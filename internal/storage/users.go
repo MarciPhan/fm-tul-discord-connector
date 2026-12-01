@@ -22,6 +22,7 @@ type Student struct {
 	Faculty     string    `json:"faculty"`
 	Role        string    `json:"role"` // "Student FM" nebo "Zaměstnanec FM"
 	AlsoStudent bool      `json:"also_student,omitempty"` // zaměstnanec, který je zároveň student: dostane obě role
+	AlsoAlumni  bool      `json:"also_alumni,omitempty"`  // student/zaměstnanec, který je i absolvent: dostane navíc roli Absolvent FM
 	VerifiedAt  time.Time `json:"verified_at"`
 	Program     string    `json:"program,omitempty"` // "ME", "IT", "AVI" nebo "-" (nevybráno / zaměstnanec / absolvent)
 }
@@ -68,6 +69,21 @@ func CheckBindingAllowed(s *Student) error {
 	return checkBindingAllowedLocked(s)
 }
 
+// LinkedDiscordID vrati Discord ucet, se kterym je dany TUL ucet uz spárovan (prazdne, pokud zadny)
+func LinkedDiscordID(s *Student) string {
+	usersMux.RLock()
+	defer usersMux.RUnlock()
+	for _, u := range usersDB {
+		if IsAlumni(u) && !IsAlumni(s) {
+			continue
+		}
+		if (u.MicrosoftID == s.MicrosoftID || strings.EqualFold(u.Email, s.Email)) && u.DiscordID != s.DiscordID {
+			return u.DiscordID
+		}
+	}
+	return ""
+}
+
 // LoadUsers nacte stavajici uzivatele z disku
 func LoadUsers() {
 	usersMux.Lock()
@@ -95,7 +111,9 @@ func SaveUser(s *Student) error {
 		return err
 	}
 
-	usersDB[s.DiscordID] = s
+	// Ulozime kopii, aby pozdejsi zmena objektu v session nezmenila zaznam v databazi
+	rec := *s
+	usersDB[s.DiscordID] = &rec
 
 	list := make([]*Student, 0, len(usersDB))
 	for _, u := range usersDB {

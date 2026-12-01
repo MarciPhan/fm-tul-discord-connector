@@ -142,3 +142,55 @@ func TestAlumniBinding(t *testing.T) {
 		t.Fatal("absolvent nesmi prebit overeneho studenta na stejnem Discord uctu")
 	}
 }
+
+// Zmena objektu studenta (napr. ze session) po ulozeni nesmi zmenit zaznam v databazi
+func TestSaveUserStoresCopy(t *testing.T) {
+	origFile := UsersStorageFile
+	UsersStorageFile = "users_test_copy.json"
+	ResetDB()
+	defer func() {
+		ResetDB()
+		_ = os.Remove("users_test_copy.json")
+		UsersStorageFile = origFile
+	}()
+
+	st := &Student{MicrosoftID: "ms-1", DiscordID: "d-1", Email: "a@tul.cz", Role: "Student FM", VerifiedAt: time.Now()}
+	if err := SaveUser(st); err != nil {
+		t.Fatal(err)
+	}
+	st.DiscordID = "d-2" // jiny ucet v prohlizeci
+	if err := CheckBindingAllowed(st); err == nil {
+		t.Fatal("jiny Discord ucet pro stejny TUL ucet musi byt odmitnut")
+	}
+	u, ok := GetUserByDiscordID("d-1")
+	if !ok || u.DiscordID != "d-1" {
+		t.Fatalf("zaznam se zmenil: %+v", u)
+	}
+	if got := LinkedDiscordID(st); got != "d-1" {
+		t.Fatalf("LinkedDiscordID = %q", got)
+	}
+}
+
+// Student, ktery se stane zamestnancem (stejne MS ID a Discord), se znovu overi bez konfliktu
+func TestStudentBecomesEmployee(t *testing.T) {
+	origFile := UsersStorageFile
+	UsersStorageFile = "users_test_role.json"
+	ResetDB()
+	defer func() {
+		ResetDB()
+		_ = os.Remove("users_test_role.json")
+		UsersStorageFile = origFile
+	}()
+
+	st := &Student{MicrosoftID: "ms-1", DiscordID: "d-1", Email: "a@tul.cz", Role: "Student FM", Program: "IT", VerifiedAt: time.Now()}
+	if err := SaveUser(st); err != nil {
+		t.Fatal(err)
+	}
+	emp := &Student{MicrosoftID: "ms-1", DiscordID: "d-1", Email: "a@tul.cz", Role: "Zaměstnanec FM", Program: "-", VerifiedAt: time.Now()}
+	if err := SaveUser(emp); err != nil {
+		t.Fatalf("zmena role nesmi byt konflikt: %v", err)
+	}
+	if u, _ := GetUserByDiscordID("d-1"); u.Role != "Zaměstnanec FM" {
+		t.Fatalf("role = %s", u.Role)
+	}
+}
