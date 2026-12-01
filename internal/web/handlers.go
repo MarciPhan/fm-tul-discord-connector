@@ -1028,7 +1028,6 @@ const indexTemplate = `<!DOCTYPE html>
 					<button class="btn" type="submit" name="p" value="ME">Mechatronika (ME)</button>
 					<button class="btn" type="submit" name="p" value="IT">Informační technologie (IT)</button>
 					<button class="btn" type="submit" name="p" value="AVI">Aplikované vědy v inženýrství (AVI)</button>
-					<button class="skip" type="submit" name="p" value="-">Obor teď nevybírám</button>
 				</form>
 				{{else}}
 				<ol class="steps">
