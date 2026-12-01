@@ -38,7 +38,7 @@ func Middleware(next http.Handler) http.Handler {
 		if !CheckRateLimit(ip, 60, time.Minute) {
 			audit.Log(audit.LevelWarning, "Rate Limit překročen", fmt.Sprintf("IP adresa `%s` odeslala příliš mnoho požadavků.", ip))
 			w.Header().Set("Retry-After", "60")
-			http.Error(w, "Příliš mnoho požadavků (Rate limit překročen). Zkuste to za chvíli.", http.StatusTooManyRequests)
+			ErrorPage(w, http.StatusTooManyRequests, "Příliš mnoho požadavků z tvé adresy. Počkej prosím minutu a zkus to znovu.")
 			return
 		}
 
