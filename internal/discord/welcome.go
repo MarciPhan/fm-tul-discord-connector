@@ -6,13 +6,25 @@ import (
 
 	"sbibolet/internal/audit"
 	"sbibolet/internal/config"
+	"sbibolet/internal/storage"
 
 	"github.com/bwmarrin/discordgo"
 )
 
-// HandleGuildMemberAdd odesle uvitaci zpravu novemu clenu serveru
+// HandleGuildMemberAdd vrati role znamemu clenu, ktery se vratil; novemu clenu odesle uvitaci zpravu
 func HandleGuildMemberAdd(s *discordgo.Session, m *discordgo.GuildMemberAdd) {
 	audit.Log(audit.LevelInfo, "Nový uživatel na serveru", fmt.Sprintf("Uživatel **%s** (`%s`) se připojil na server.", m.User.Username, m.User.ID))
+
+	// Kdo už je ověřený (odešel a vrátil se přes pozvánku), dostane role zpět hned, bez nového ověřování
+	if st, ok := storage.GetUserByDiscordID(m.User.ID); ok {
+		if err := PerformJoinAndRole(m.User.ID, "", st); err != nil {
+			log.Printf("Obnovení rolí po návratu %s selhalo: %v", m.User.ID, err)
+			audit.Log(audit.LevelDanger, "Obnovení rolí selhalo", fmt.Sprintf("Uživatel <@%s> se vrátil na server, ale role se nepodařilo obnovit: %v", m.User.ID, err))
+		} else {
+			audit.Log(audit.LevelSuccess, "Role obnoveny", fmt.Sprintf("Uživatel <@%s> se vrátil na server, ověřené role mu byly vráceny.", m.User.ID))
+		}
+		return
+	}
 
 	channelID := config.GetWelcomeChannelID()
 	if channelID == "" {

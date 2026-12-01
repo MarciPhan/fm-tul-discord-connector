@@ -68,6 +68,13 @@ func PerformJoinAndRole(discordUserID, userAccessToken string, student *storage.
 		}
 	}
 
+	// Student nebo zamestnanec, ktery je zaroven absolvent, dostane navic roli Absolvent FM
+	if student.Role != "Absolvent FM" && student.AlsoAlumni {
+		if id := resolveRoleID(serverRoles, "", roleNameAlumni); id != "" {
+			rolesToAdd = append(rolesToAdd, id)
+		}
+	}
+
 	// Studijni program z vyberu na webu (jen ME, IT, AVI; jine hodnoty se ignoruji)
 	programRoleIDs := map[string]string{}
 	for _, p := range []string{"ME", "IT", "AVI"} {
@@ -81,6 +88,24 @@ func PerformJoinAndRole(discordUserID, userAccessToken string, student *storage.
 				if p != student.Program && other != "" {
 					programRolesToRemove = append(programRolesToRemove, other)
 				}
+			}
+		}
+	}
+
+	// Zmena role (student -> zamestnanec a naopak): role, na ktere uz nema narok, se odeberou.
+	// Absolvent nic neodebira, zamestnanec, ktery je zaroven student, si nechava obe.
+	switch {
+	case student.Role == "Student FM":
+		if id := resolveRoleID(serverRoles, config.GetFMStaffRoleID(), roleNameStaff); id != "" {
+			programRolesToRemove = append(programRolesToRemove, id)
+		}
+	case student.Role == "Zaměstnanec FM" && !student.AlsoStudent:
+		if id := resolveRoleID(serverRoles, config.GetFMStudentRoleID(), roleNameStudent); id != "" {
+			programRolesToRemove = append(programRolesToRemove, id)
+		}
+		for _, id := range programRoleIDs {
+			if id != "" {
+				programRolesToRemove = append(programRolesToRemove, id)
 			}
 		}
 	}
@@ -139,7 +164,7 @@ func PerformJoinAndRole(discordUserID, userAccessToken string, student *storage.
 		rResp.Body.Close()
 	}
 
-	// Zmena oboru: ostatni programove role se odeberou
+	// Zmena oboru nebo role: role, na ktere uz uzivatel nema narok, se odeberou
 	for _, roleID := range programRolesToRemove {
 		delURL := fmt.Sprintf("https://discord.com/api/v10/guilds/%s/members/%s/roles/%s", guildID, discordUserID, roleID)
 		dReq, _ := http.NewRequest("DELETE", delURL, nil)

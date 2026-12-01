@@ -80,6 +80,21 @@ func (rw rewrite) RoundTrip(r *http.Request) (*http.Response, error) {
 	return baseTransport.RoundTrip(r)
 }
 
+// role, ktere ma clen po zmene student -> zamestnanec ztratit (Student FM + obory), resp. opacne
+func staleStudent(member bool) []string {
+	if !member {
+		return nil
+	}
+	return []string{"1", "3", "4", "5"}
+}
+
+func staleStaff(member bool) []string {
+	if !member {
+		return nil
+	}
+	return []string{"2"}
+}
+
 func TestJoinAndRoleMatrix(t *testing.T) {
 	fd := &fakeDiscord{}
 	srv := httptest.NewServer(fd)
@@ -119,14 +134,17 @@ func TestJoinAndRoleMatrix(t *testing.T) {
 				want = []string{"1", "5"}
 				rem = []string{"3", "4"}
 			}
+			rem = append([]string{"2"}, rem...) // student uz nema roli zamestnance
 			if !member {
 				rem = nil
 			}
 			cases = append(cases, tc{"student/" + p, storage.Student{Name: "A B", Role: "Student FM", Program: p}, member, want, rem})
 		}
 		cases = append(cases,
-			tc{"zamestnanec", storage.Student{Name: "A B", Role: "Zaměstnanec FM", Program: "-"}, member, []string{"2"}, nil},
+			tc{"zamestnanec", storage.Student{Name: "A B", Role: "Zaměstnanec FM", Program: "-"}, member, []string{"2"}, staleStudent(member)},
 			tc{"zamestnanec+student", storage.Student{Name: "A B", Role: "Zaměstnanec FM", AlsoStudent: true, Program: "-"}, member, []string{"1", "2"}, nil},
+			tc{"zamestnanec+absolvent", storage.Student{Name: "A B", Role: "Zaměstnanec FM", AlsoAlumni: true, Program: "-"}, member, []string{"2", "6"}, staleStudent(member)},
+			tc{"student+absolvent", storage.Student{Name: "A B", Role: "Student FM", AlsoAlumni: true, Program: "-"}, member, []string{"1", "6"}, staleStaff(member)},
 			tc{"absolvent", storage.Student{Name: "x", Role: "Absolvent FM", Program: "-"}, member, []string{"6"}, nil},
 		)
 	}
