@@ -33,6 +33,9 @@ func Setup() {
 	mux.HandleFunc("GET /mock-msal", HandleMockMSAL)
 	mux.HandleFunc("GET /mock-discord", HandleMockDiscord)
 	mux.HandleFunc("GET /logout", HandleLogout)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { // neexistujici cesta (bez doteku session)
+		security.ErrorPage(w, http.StatusNotFound, "Tato stránka neexistuje.")
+	})
 
 	// Oficialni symbol FM TUL a fotky (vestavene v binarce)
 	staticRoot, _ := fs.Sub(staticFS, "static")

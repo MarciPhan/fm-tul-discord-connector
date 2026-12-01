@@ -73,6 +73,40 @@ func getDiscordLoginURL(origin string, state string) string {
 	return fmt.Sprintf("https://discord.com/oauth2/authorize?%s", values.Encode())
 }
 
+// getDiscordSwitchURL: stejne propojeni, ale s vynucenou obrazovkou Discordu ("Prihlasen jako ... Nejsi ty?"),
+// kde si clovek muze prepnout ucet
+func getDiscordSwitchURL(origin, state string) string {
+	return strings.Replace(getDiscordLoginURL(origin, state), "prompt=none", "prompt=consent", 1)
+}
+
+var (
+	nameCache = map[string]struct {
+		name string
+		at   time.Time
+	}{}
+	nameCacheMux sync.Mutex
+)
+
+// linkedDiscordName vrati jmeno propojeneho Discord uctu (cache 10 minut, aby uvodni stranka nevolala API pri kazdem nacteni)
+func linkedDiscordName(id string) string {
+	nameCacheMux.Lock()
+	c, ok := nameCache[id]
+	nameCacheMux.Unlock()
+	if ok && time.Since(c.at) < 10*time.Minute {
+		return c.name
+	}
+	name := discord.UserName(id)
+	if name != "" {
+		nameCacheMux.Lock()
+		nameCache[id] = struct {
+			name string
+			at   time.Time
+		}{name, time.Now()}
+		nameCacheMux.Unlock()
+	}
+	return name
+}
+
 // programForRole: zamestnanec obor nevybira ("-"), student ho jeste musi vybrat ("")
 func programForRole(role string) string {
 	if role == "Zaměstnanec FM" {
@@ -178,6 +212,19 @@ func HandleStart(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, getMicrosoftLoginURL(origin, msState, security.PKCEChallenge(verifier)), http.StatusFound)
 }
 
+// channelRoleIDs vybere role, jejichz kanaly se v ukazce na uvodni strance ukazuji
+// (zamestnanec nevidi kanaly pro studenty, napr. vyber oboru)
+func channelRoleIDs(st *storage.Student) []string {
+	if st != nil && st.Role == "Zaměstnanec FM" {
+		ids := []string{config.GetFMStaffRoleID()}
+		if st.AlsoStudent {
+			ids = append(ids, config.GetFMStudentRoleID())
+		}
+		return ids
+	}
+	return []string{config.GetFMStudentRoleID()}
+}
+
 // --- HLAVNI STRANKA ---
 
 func HandleIndex(w http.ResponseWriter, r *http.Request) {
@@ -205,13 +252,16 @@ func HandleIndex(w http.ResponseWriter, r *http.Request) {
 	discordURL := getDiscordLoginURL(origin, discordState)
 
 	serverURL := config.Cfg.DiscordInviteURL
+	reconnect := false
+	linkedName, switchURL := "", ""
 	if st := sess.GetStudent(); st != nil && st.DiscordID != "" {
-		serverURL = discord.ServerLink(st.DiscordID, serverURL)
-		// Kdo už má propojený Discord, ale na serveru není, se přidá automaticky
-		// stejně jako v krocích 1 a 2 (bez pozvánky)
-		if serverURL == config.Cfg.DiscordInviteURL {
-			serverURL = discordURL
-		}
+		// Kdo je na serveru a má role, jde na server; kdo ne, obnoví přístup. V obou případech
+		// vede odkaz přes Discord propojení, aby se ověřilo, že je přihlášen správným účtem
+		// (jiný účet by otevřel server, kde není, a ukázal prázdný Discord)
+		reconnect = discord.ServerLink(st, serverURL) == config.Cfg.DiscordInviteURL
+		serverURL = discordURL
+		linkedName = linkedDiscordName(st.DiscordID)
+		switchURL = getDiscordSwitchURL(origin, discordState)
 	}
 
 	data := map[string]interface{}{
@@ -220,10 +270,13 @@ func HandleIndex(w http.ResponseWriter, r *http.Request) {
 		"MSURL":         msURL,
 		"DiscordURL":    discordURL,
 		"InviteURL":     config.Cfg.DiscordInviteURL,
+		"Reconnect":     reconnect,
+		"LinkedName":    linkedName,
+		"SwitchURL":     switchURL,
 		"NeedProgram":   sess.GetStudent() != nil && sess.GetStudent().DiscordID == "" && sess.GetStudent().Program == "",
 		"EnableDevMock": config.Cfg.EnableDevMock,
 	}
-	data["Cmd"], data["Channels"] = terminalLines(randomChannels(channelsShown))
+	data["Cmd"], data["Channels"] = terminalLines(randomChannels(channelsShown, channelRoleIDs(sess.GetStudent())))
 
 	tmpl := template.Must(template.New("index").Parse(indexTemplate))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -235,13 +288,13 @@ func HandleIndex(w http.ResponseWriter, r *http.Request) {
 func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 	ip := security.GetClientIP(r)
 	if !security.CheckRateLimit("oauth_msal_"+ip, 10, time.Minute) {
-		http.Error(w, "Příliš mnoho pokusů o přihlášení. Počkejte chvíli.", http.StatusTooManyRequests)
+		security.ErrorPage(w, http.StatusTooManyRequests, "Příliš mnoho pokusů o přihlášení. Počkej prosím chvíli a zkus to znovu.")
 		return
 	}
 
 	sess := session.GetExisting(r)
 	if sess == nil {
-		http.Error(w, "Neplatná nebo expirovaná relace. Zkuste to znovu z hlavní stránky.", http.StatusBadRequest)
+		security.ErrorPage(w, http.StatusBadRequest, "Neplatná nebo expirovaná relace. Zkuste to znovu z hlavní stránky.")
 		return
 	}
 
@@ -250,7 +303,7 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 	verifier, ok := sess.ConsumeMSALState(reqState)
 	if !ok {
 		log.Printf("Bezpečnostní varování: Neplatný MSAL state parametr od IP %s", ip)
-		http.Error(w, "Neplatný bezpečnostní token (možný pokus o CSRF útok nebo opakovaný požadavek).", http.StatusForbidden)
+		security.ErrorPage(w, http.StatusForbidden, "Odkaz pro přihlášení už není platný (byl použit nebo vypršel). Začni prosím znovu od úvodní stránky.")
 		return
 	}
 
@@ -284,13 +337,13 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 		signer, err := msalSigner()
 		if err != nil {
 			log.Printf("MSAL client assertion: %v", err)
-			http.Error(w, "Chyba konfigurace přihlášení k Microsoft TUL.", http.StatusInternalServerError)
+			security.ErrorPage(w, http.StatusInternalServerError, "Chyba konfigurace přihlášení k Microsoft TUL.")
 			return
 		}
 		assertion, err := signer.Assertion(tokenURL)
 		if err != nil {
 			log.Printf("MSAL client assertion: %v", err)
-			http.Error(w, "Chyba konfigurace přihlášení k Microsoft TUL.", http.StatusInternalServerError)
+			security.ErrorPage(w, http.StatusInternalServerError, "Chyba konfigurace přihlášení k Microsoft TUL.")
 			return
 		}
 		form.Set("client_assertion_type", msalauth.AssertionType)
@@ -302,13 +355,13 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 	resp, err := http.PostForm(tokenURL, form)
 	if err != nil {
 		log.Printf("MSAL Token error: %v", err)
-		http.Error(w, "Chyba při ověřování přihlášení u Microsoft TUL.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Chyba při ověřování přihlášení u Microsoft TUL.")
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("MSAL Token error: status %d", resp.StatusCode)
-		http.Error(w, "Chyba při ověřování přihlášení u Microsoft TUL.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Chyba při ověřování přihlášení u Microsoft TUL.")
 		return
 	}
 
@@ -318,7 +371,7 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 		IDToken     string `json:"id_token"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&tokenRes); err != nil || tokenRes.AccessToken == "" {
-		http.Error(w, "Neplatná odpověď z Microsoft TUL.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Neplatná odpověď z Microsoft TUL.")
 		return
 	}
 
@@ -330,13 +383,13 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 	gResp, gErr := client.Do(req)
 	if gErr != nil {
 		log.Printf("Graph API error: %v", gErr)
-		http.Error(w, "Nepodařilo se načíst profil z Microsoft Graph API.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Nepodařilo se načíst profil z Microsoft Graph API.")
 		return
 	}
 	defer gResp.Body.Close()
 	if gResp.StatusCode != http.StatusOK {
 		log.Printf("Graph API error: status %d", gResp.StatusCode)
-		http.Error(w, "Nepodařilo se načíst profil z Microsoft Graph API.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Nepodařilo se načíst profil z Microsoft Graph API.")
 		return
 	}
 
@@ -350,7 +403,7 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 		EmployeeType      string `json:"employeeType"`
 	}
 	if err := json.NewDecoder(gResp.Body).Decode(&profile); err != nil {
-		http.Error(w, "Chyba čtení profilu.", http.StatusInternalServerError)
+		security.ErrorPage(w, http.StatusInternalServerError, "Chyba čtení profilu.")
 		return
 	}
 
@@ -362,7 +415,7 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 	// 4. Striktni validace univerzitni domeny TUL
 	if !security.IsValidTULEmail(email) {
 		log.Printf("Zamítnuto neoprávněné přihlášení s emailem: %s", email)
-		http.Error(w, "Přístup povolen pouze s univerzitním účtem TUL (@tul.cz).", http.StatusForbidden)
+		security.ErrorPage(w, http.StatusForbidden, "Přístup povolen pouze s univerzitním účtem TUL (@tul.cz).")
 		return
 	}
 
@@ -400,7 +453,7 @@ func HandleMSAL(w http.ResponseWriter, r *http.Request) {
 func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	ip := security.GetClientIP(r)
 	if !security.CheckRateLimit("oauth_discord_"+ip, 10, time.Minute) {
-		http.Error(w, "Příliš mnoho pokusů o propojení Discordu. Počkejte chvíli.", http.StatusTooManyRequests)
+		security.ErrorPage(w, http.StatusTooManyRequests, "Příliš mnoho pokusů o propojení Discordu. Počkej prosím chvíli a zkus to znovu.")
 		return
 	}
 
@@ -409,17 +462,21 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	student := sess.GetStudent()
-	if student == nil {
+	cur := sess.GetStudent()
+	if cur == nil {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
+	// Pracujeme s kopii: neuspesny pokus s jinym Discord uctem nesmi zmenit studenta v session
+	// (a pres sdileny ukazatel ani zaznam v databazi)
+	cp := *cur
+	student := &cp
 
 	// 1. Striktni validace CSRF state parametru s atomickym spotrebovanim
 	reqState := r.URL.Query().Get("state")
 	if !sess.ConsumeDiscordState(reqState) {
 		log.Printf("Bezpečnostní varování: Neplatný Discord state parametr od IP %s", ip)
-		http.Error(w, "Neplatný bezpečnostní token (možný pokus o CSRF útok nebo opakovaný požadavek).", http.StatusForbidden)
+		security.ErrorPage(w, http.StatusForbidden, "Odkaz pro přihlášení už není platný (byl použit nebo vypršel). Začni prosím znovu od úvodní stránky.")
 		return
 	}
 
@@ -447,13 +504,13 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	resp, err := http.PostForm("https://discord.com/api/v10/oauth2/token", form)
 	if err != nil {
 		log.Printf("Discord OAuth token exchange selhal: %v", err)
-		http.Error(w, "Chyba při komunikaci s Discord OAuth.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Chyba při komunikaci s Discord OAuth.")
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("Discord OAuth token exchange selhal: status %d", resp.StatusCode)
-		http.Error(w, "Chyba při komunikaci s Discord OAuth.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Chyba při komunikaci s Discord OAuth.")
 		return
 	}
 
@@ -463,7 +520,7 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&tokenRes); err != nil || tokenRes.AccessToken == "" {
 		log.Printf("Discord OAuth: neplatná odpověď tokenu: %v", err)
-		http.Error(w, "Neplatná odpověď z Discord OAuth.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Neplatná odpověď z Discord OAuth.")
 		return
 	}
 
@@ -475,13 +532,13 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	uResp, uErr := client.Do(req)
 	if uErr != nil {
 		log.Printf("Discord users/@me error: %v", uErr)
-		http.Error(w, "Nepodařilo se načíst profil z Discord API.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Nepodařilo se načíst profil z Discord API.")
 		return
 	}
 	defer uResp.Body.Close()
 	if uResp.StatusCode != http.StatusOK {
 		log.Printf("Discord users/@me error: status %d", uResp.StatusCode)
-		http.Error(w, "Nepodařilo se načíst profil z Discord API.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Nepodařilo se načíst profil z Discord API.")
 		return
 	}
 
@@ -491,11 +548,25 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(uResp.Body).Decode(&discordUser); err != nil || discordUser.ID == "" {
 		log.Printf("Discord OAuth: neplatný uživatelský profil: %v", err)
-		http.Error(w, "Nepodařilo se načíst Discord profil.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Nepodařilo se načíst Discord profil.")
 		return
 	}
 
 	student.DiscordID = discordUser.ID
+	// Kdo je uz overeny skolnim uctem (student/zamestnanec) a pokracuje jako absolvent, nepridava se
+	// jako novy absolvent: zachova si sve overene role a dostane k nim jeste Absolvent FM
+	existing, hasExisting := storage.GetUserByDiscordID(discordUser.ID)
+	alumniExtra := false
+	if hasExisting && !storage.IsAlumni(existing) {
+		if student.Role == "Absolvent FM" {
+			rec := *existing
+			rec.AlsoAlumni = true
+			student = &rec
+			alumniExtra = true
+		} else if existing.AlsoAlumni {
+			student.AlsoAlumni = true
+		}
+	}
 	if student.Role == "Absolvent FM" {
 		student.MicrosoftID = storage.AlumniPrefix + discordUser.ID
 		student.Email = discordUser.ID + "@absolvent.invalid"
@@ -506,7 +577,7 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	if err := storage.CheckBindingAllowed(student); err != nil {
 		log.Printf("Zamítnuto vícenásobné spárování účtu: %v", err)
 		audit.Log(audit.LevelDanger, "Zablokován Multi-Accounting", fmt.Sprintf("Uživatel **%s** (%s) se pokusil ověřit více Discord účtů.", student.Name, student.Email))
-		http.Error(w, fmt.Sprintf("Bezpečnostní omezení: %v", err), http.StatusConflict)
+		renderBindingConflict(w, sess, student, discordUser.Username, origin)
 		return
 	}
 
@@ -515,18 +586,18 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("Chyba při přiřazení rolí na Discordu: %v", err)
 		audit.Log(audit.LevelDanger, "Ověření nedokončeno", fmt.Sprintf("Uživateli **%s** (%s) se nepodařilo přidat roli nebo členství na serveru: %v", student.Name, student.Email, err))
-		http.Error(w, "Školní účet je ověřený, ale na Discordu se nepodařilo přidělit role. Zkus to prosím za chvíli znovu, nebo napiš správcům.", http.StatusBadGateway)
+		security.ErrorPage(w, http.StatusBadGateway, "Školní účet je ověřený, ale na Discordu se nepodařilo přidělit role. Zkus to prosím za chvíli znovu, nebo napiš správcům.")
 		return
 	}
 
-	if student.Role == "Absolvent FM" {
+	if student.Role == "Absolvent FM" && !alumniExtra {
 		discord.RequestAlumniApproval(student.DiscordID, student.Name)
 	}
 
 	// 6. Bezpecne ulozeni
 	if err := storage.SaveUser(student); err != nil {
 		log.Printf("Chyba při ukládání uživatele: %v", err)
-		http.Error(w, "Chyba při ukládání registrace.", http.StatusInternalServerError)
+		security.ErrorPage(w, http.StatusInternalServerError, "Chyba při ukládání registrace.")
 		return
 	}
 
@@ -536,7 +607,7 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	audit.Log(audit.LevelSuccess, "Uživatel ověřen", fmt.Sprintf("Identita **%s** (%s) spárována s účtem <@%s>.", student.Name, student.Email, student.DiscordID))
 
 	// Kdo na serveru je, jde rovnou na něj; kdo odešel, dostane pozvánku
-	link := discord.ServerLink(student.DiscordID, config.Cfg.DiscordInviteURL)
+	link := discord.ServerLink(student, config.Cfg.DiscordInviteURL)
 	if link != "" && (link == config.Cfg.DiscordInviteURL && isValidDiscordInvite(link) || strings.HasPrefix(link, "https://discord.com/channels/")) {
 		http.Redirect(w, r, link, http.StatusFound)
 		return
@@ -544,11 +615,28 @@ func HandleDiscord(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
+// renderBindingConflict vysvetli, proc propojeni nejde, a nabidne zopakovani s spravnym Discord uctem
+func renderBindingConflict(w http.ResponseWriter, sess *session.Session, student *storage.Student, currentName, origin string) {
+	linkedID := storage.LinkedDiscordID(student)
+	text := "Tento Discord účet je už spárován s jiným univerzitním účtem."
+	if linkedID != "" {
+		who := "jiným Discord účtem"
+		if name := discord.UserName(linkedID); name != "" {
+			who = "Discord účtem " + name
+		}
+		text = fmt.Sprintf("Tvůj TUL účet (%s) je už propojen s %s, ale teď jsi v Discordu přihlášen jako %s.", student.Email, who, currentName)
+	}
+	state := security.GenerateStateToken()
+	sess.SetDiscordState(state)
+	text += " Přepni se v Discordu na správný účet (v prohlížeči i v aplikaci pro počítač, odkaz se může otevřít v ní) a zkus to znovu. Pokud to nejde, napiš správcům serveru."
+	security.ErrorPageRetry(w, http.StatusConflict, text, getDiscordSwitchURL(origin, state))
+}
+
 // --- MOCK ENDPOINTY ---
 
 func HandleMockMSAL(w http.ResponseWriter, r *http.Request) {
 	if !config.Cfg.EnableDevMock {
-		http.NotFound(w, r)
+		security.ErrorPage(w, http.StatusNotFound, "Tato stránka neexistuje.")
 		return
 	}
 	sess := session.GetOrCreate(w, r)
@@ -565,7 +653,7 @@ func HandleMockMSAL(w http.ResponseWriter, r *http.Request) {
 
 func HandleMockDiscord(w http.ResponseWriter, r *http.Request) {
 	if !config.Cfg.EnableDevMock {
-		http.NotFound(w, r)
+		security.ErrorPage(w, http.StatusNotFound, "Tato stránka neexistuje.")
 		return
 	}
 	sess := session.GetOrCreate(w, r)
@@ -679,6 +767,7 @@ const indexTemplate = `<!DOCTYPE html>
 		.hint { margin-top: 0.9rem; font-size: 0.82rem; color: var(--muted); }
 		.cmd { font: 500 0.78rem/1 var(--mono); padding: 0.2rem 0.45rem; border-radius: 0.35rem; background: #e9ebfd; color: #3b45ab; }
 		.role { display: inline-flex; align-items: center; gap: 0.45rem; margin-top: 0.55rem; padding: 0.22rem 0.6rem 0.22rem 0.5rem; border: 1px solid var(--line); border-radius: 0.4rem; font-size: 0.82rem; font-weight: 500; color: var(--ink); background: #faf8f4; }
+		.role i.staff { background: #99aab5; }
 		.role i { width: 0.7rem; height: 0.7rem; border-radius: 50%; background: var(--orange); flex: none; }
 		.lk { position: relative; width: 14px; height: 14px; flex: none; color: #8e8a82; }
 		.chlist.open .lk { color: var(--orange-deep); }
@@ -914,14 +1003,17 @@ const indexTemplate = `<!DOCTYPE html>
 				{{else if not .Session.DiscordID}}
 				<h1>Školní účet <mark>ověřen</mark></h1>
 				<p class="lead">Jsi poznán jako {{.Session.Role}}. Zbývá vybrat obor a propojit Discord, pak se dostaneš na server.</p>
+				{{else if .Reconnect}}
+				<h1>Účet je <mark>ověřen</mark></h1>
+				<p class="lead">Školní účet i Discord máš propojené, ale na serveru teď nejsi, nebo ti tam chybí role. Obnov přístup a role ti vrátíme.</p>
 				{{else}}
 				<h1>Ověření <mark>dokončeno</mark></h1>
 				<p class="lead">Role ti byly přiděleny. Fakultní kanály na Discordu se ti odemkly.</p>
 				{{end}}
-				<div class="chlist{{if and .Session .Session.DiscordID}} open{{end}}">
+				<div class="chlist{{if and .Session .Session.DiscordID (not .Reconnect)}} open{{end}}">
 					<div class="term" role="img" aria-label="Kanály, které se po ověření odemknou">
 						<p class="tl" style="--n:{{.Cmd.N}};--d:{{.Cmd.Delay}};--e:{{.Cmd.End}}"><span class="pr">$</span><span class="tx">{{.Cmd.Name}}</span></p>
-						{{range .Channels}}<p class="tl ch" style="--n:{{.N}};--d:{{.Delay}};--e:{{.End}}"><span class="hash">#</span><span class="tx">{{.Name}}</span><span class="st">{{if and $.Session $.Session.DiscordID}}odemčeno{{else}}zamčeno{{end}}</span></p>
+						{{range .Channels}}<p class="tl ch" style="--n:{{.N}};--d:{{.Delay}};--e:{{.End}}"><span class="hash">#</span><span class="tx">{{.Name}}</span><span class="st">{{if and $.Session $.Session.DiscordID (not $.Reconnect)}}odemčeno{{else}}zamčeno{{end}}</span></p>
 						{{end}}<p class="tl last"><span class="pr">$</span><span class="cursor" aria-hidden="true"></span></p>
 					</div>
 					<p class="hint">Ověření je jednorázové a po něm tě rovnou přesměrujeme na server</p>
@@ -959,7 +1051,7 @@ const indexTemplate = `<!DOCTYPE html>
 									<p class="alt">Absolvent bez školního účtu? <a href="/absolvent">Pokračuj přes Discord</a></p>
 							{{else}}
 								<p class="who"><b>{{.Session.Name}}</b><br>{{.Session.Email}}</p>
-								<span class="role"><i></i>{{.Session.Role}}</span>
+								<span class="role"><i{{if eq .Session.Role "Zaměstnanec FM"}} class="staff"{{end}}></i>{{.Session.Role}}</span>{{if .Session.AlsoStudent}} <span class="role"><i></i>Student FM</span>{{end}}{{if .Session.AlsoAlumni}} <span class="role"><i></i>Absolvent FM</span>{{end}}
 							{{end}}
 						</div>
 					</li>
@@ -990,11 +1082,12 @@ const indexTemplate = `<!DOCTYPE html>
 						<div class="head"><h2>Server</h2><span class="chip">{{if and .Session .Session.DiscordID}}Na řadě{{else}}Čeká{{end}}</span></div>
 						<div class="body">
 							{{if and .Session .Session.DiscordID}}
-								<p>Role ti byly přiděleny automaticky a fakultní kanály se ti odemkly.</p>
+								<p>{{if .Reconnect}}Na serveru nejsi, nebo ti chybí role. Obnovíme tvůj přístup a role se přidělí znovu.{{else}}Role ti byly přiděleny automaticky a fakultní kanály se ti odemkly.{{end}}</p>
 								<a href="{{if .ServerURL}}{{.ServerURL}}{{else}}https://discord.com/app{{end}}" class="btn">
-									Otevřít server na Discordu
+									{{if .Reconnect}}Obnovit přístup na server{{else}}Otevřít server na Discordu{{end}}
 									<svg class="arrow" width="18" height="12" viewBox="0 0 18 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 6h15M11 1l5 5-5 5"/></svg>
 								</a>
+								{{if .LinkedName}}<p class="alt">Propojeno s Discord účtem <b>{{.LinkedName}}</b>. Nejsi to ty? <a href="{{.SwitchURL}}">Přepnout účet</a></p>{{end}}
 							{{else}}
 								<p>Po přihlášení tě přesměrujeme na server s přidělenými rolemi.</p>
 							{{end}}
@@ -1010,8 +1103,13 @@ const indexTemplate = `<!DOCTYPE html>
 					{{else}}
 					<p class="ln" style="--d:0.4s">&gt; školní účet … <b>ověřen</b></p>
 					<p class="ln" style="--d:1.0s">&gt; discord … <b>propojen</b></p>
-					<p class="ln" style="--d:1.6s">&gt; role … <b>{{.Session.Role}}</b></p>
+					{{if .Reconnect}}
+					<p class="ln" style="--d:1.6s">&gt; server … <b>nepřipojen nebo bez rolí</b></p>
+					<p class="ln" style="--d:2.2s">&gt; <b>čeká na obnovení přístupu</b><span class="cursor" aria-hidden="true"></span></p>
+					{{else}}
+					<p class="ln" style="--d:1.6s">&gt; role … <b>{{.Session.Role}}{{if .Session.AlsoStudent}} + Student FM{{end}}{{if .Session.AlsoAlumni}} + Absolvent FM{{end}}</b></p>
 					<p class="ln" style="--d:2.2s">&gt; <b>hotovo</b><span class="cursor" aria-hidden="true"></span></p>
+					{{end}}
 					{{end}}
 				</div>
 				{{end}}

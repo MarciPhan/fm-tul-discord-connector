@@ -37,10 +37,10 @@ type guildChannel struct {
 	Overwrites []permOverwrite `json:"permission_overwrites"`
 }
 
-// everyoneView vraci 1 (@everyone smi kanal videt), -1 (nesmi) nebo 0 (bez prepisu)
-func everyoneView(ow []permOverwrite, guildID string) int {
+// viewFor vraci 1 (cil smi kanal videt), -1 (nesmi) nebo 0 (bez prepisu); cil je @everyone nebo role
+func viewFor(ow []permOverwrite, targetID string) int {
 	for _, o := range ow {
-		if o.ID != guildID {
+		if o.ID != targetID {
 			continue
 		}
 		allow, _ := strconv.ParseUint(o.Allow, 10, 64)
@@ -55,26 +55,37 @@ func everyoneView(ow []permOverwrite, guildID string) int {
 	return 0
 }
 
-// lockedChannelNames vybere textove kanaly, ktere neovereny uzivatel (@everyone) nevidi.
+// lockedChannelNames vybere textove kanaly, ktere neovereny uzivatel (@everyone) nevidi,
+// ale ma je videt aspon jedna z roli roleIDs (napr. Student FM). Kanaly jen pro moderatory
+// nebo pro jinou skupinu (vyber oboru u zamestnancu) se tak neukazuji.
 // Kanal bez vlastniho prepisu dedi pravo od kategorie.
-func lockedChannelNames(chs []guildChannel, guildID string) []string {
-	cats := map[string]int{}
+func lockedChannelNames(chs []guildChannel, guildID string, roleIDs []string) []string {
+	cats := map[string]guildChannel{}
 	for _, c := range chs {
 		if c.Type == 4 {
-			cats[c.ID] = everyoneView(c.Overwrites, guildID)
+			cats[c.ID] = c
 		}
+	}
+	effective := func(c guildChannel, id string) int {
+		v := viewFor(c.Overwrites, id)
+		if v == 0 && c.ParentID != "" {
+			v = viewFor(cats[c.ParentID].Overwrites, id)
+		}
+		return v
 	}
 	var names []string
 	for _, c := range chs {
 		if c.Type != 0 && c.Type != 5 {
 			continue
 		}
-		v := everyoneView(c.Overwrites, guildID)
-		if v == 0 && c.ParentID != "" {
-			v = cats[c.ParentID]
+		if effective(c, guildID) >= 0 {
+			continue
 		}
-		if v < 0 {
-			names = append(names, c.Name)
+		for _, r := range roleIDs {
+			if effective(c, r) > 0 {
+				names = append(names, c.Name)
+				break
+			}
 		}
 	}
 	return names
@@ -82,12 +93,12 @@ func lockedChannelNames(chs []guildChannel, guildID string) []string {
 
 var chanCache struct {
 	sync.Mutex
-	names []string
-	at    time.Time
+	chs  []guildChannel
+	at   time.Time
 	busy  bool
 }
 
-// refreshChannels stahne kanaly serveru z Discordu a ulozi neverejne do cache
+// refreshChannels stahne kanaly serveru z Discordu a ulozi je do cache
 func refreshChannels() {
 	defer func() {
 		chanCache.Lock()
@@ -117,21 +128,21 @@ func refreshChannels() {
 	if err := json.NewDecoder(resp.Body).Decode(&chs); err != nil {
 		return
 	}
-	names := lockedChannelNames(chs, guildID)
 	chanCache.Lock()
-	chanCache.names, chanCache.at = names, time.Now()
+	chanCache.chs, chanCache.at = chs, time.Now()
 	chanCache.Unlock()
 }
 
-// randomChannels vrati n nahodnych neverejnych kanalu (nebo zalozni seznam)
-func randomChannels(n int) []string {
+// randomChannels vrati n nahodnych kanalu, ktere se roli roleIDs odemknou (nebo zalozni seznam)
+func randomChannels(n int, roleIDs []string) []string {
 	chanCache.Lock()
-	pool := append([]string(nil), chanCache.names...)
+	chs := chanCache.chs
 	if time.Since(chanCache.at) > channelsTTL && !chanCache.busy {
 		chanCache.busy = true
 		go refreshChannels()
 	}
 	chanCache.Unlock()
+	pool := lockedChannelNames(chs, config.Cfg.DiscordGuildID, roleIDs)
 	if len(pool) == 0 {
 		pool = append(pool, fallbackChannels...)
 	}

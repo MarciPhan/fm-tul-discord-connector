@@ -167,3 +167,48 @@ func TestProgramChoiceRules(t *testing.T) {
 		t.Fatalf("/absolvent: location=%q", rec.Header().Get("Location"))
 	}
 }
+
+// Kdo má propojený Discord, ale nelze ho potvrdit na serveru (odešel nebo bez rolí),
+// nesmí na landing page vidět "odemčeno" ani odkaz na server, ale obnovu přístupu.
+func TestIndexReconnectState(t *testing.T) {
+	config.Cfg.HMACSecret = "test-secret"
+	config.Cfg.DiscordToken, config.Cfg.DiscordGuildID = "", ""
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", HandleIndex)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	cookie := rec.Result().Cookies()[0]
+	sess := session.GetExisting(func() *http.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.AddCookie(cookie)
+		return r
+	}())
+	sess.SetStudent(&storage.Student{MicrosoftID: "x", DiscordID: "1193297453068337282", Name: "T", Role: "Zaměstnanec FM"})
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.AddCookie(cookie)
+	mux.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	for _, want := range []string{"Obnovit přístup na server", "nepřipojen nebo bez rolí", "https://discord.com/oauth2/authorize"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("chybí %q", want)
+		}
+	}
+	for _, bad := range []string{"odemčeno", "Role ti byly přiděleny", "Otevřít server na Discordu"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("nemá obsahovat %q", bad)
+		}
+	}
+}
+
+func TestDiscordSwitchURLForcesConsent(t *testing.T) {
+	u := getDiscordSwitchURL("https://x.test", "st")
+	if !strings.Contains(u, "prompt=consent") || strings.Contains(u, "prompt=none") {
+		t.Errorf("switch URL musí vynutit consent: %s", u)
+	}
+	if !strings.Contains(getDiscordLoginURL("https://x.test", "st"), "prompt=none") {
+		t.Error("běžné propojení má zůstat bez prompt=consent")
+	}
+}
