@@ -198,7 +198,8 @@ func HandleProgramReactionAdd(s *discordgo.Session, r *discordgo.MessageReaction
 			if otherID, ok := byName[set.roles[other]]; ok {
 				_ = s.GuildMemberRoleRemove(r.GuildID, r.UserID, otherID)
 			}
-			botRemovedReaction(r.UserID, r.MessageID, other)
+			// bez botRemovedReaction: reakce tam nemusela být a značka by minutu polykala skutečné sundání;
+			// odebrání role vyměněné reakce je navíc žádoucí
 			_ = s.MessageReactionRemove(r.ChannelID, r.MessageID, other, r.UserID)
 		}
 	}
